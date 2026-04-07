@@ -19,6 +19,8 @@ class App(tk.Tk):
         if sys.platform == "win32":
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("contract.app")
         super().__init__()
+        self._info_json_path = self._info_json_candidates()[0]
+        self._info_json_encoding = "utf-8"
         self._info_data = self._load_info_data()
         self._supplier_options_map = self._build_supplier_options(self._info_data.get("companies"))
 
@@ -59,12 +61,14 @@ class App(tk.Tk):
             ctypes.windll.user32.SendMessageW(hwnd, 0x0080, 0, hicon)  # WM_SETICON ICON_SMALL
 
     @staticmethod
-    def _load_info_data() -> dict:
-        candidates = [
+    def _info_json_candidates() -> list[Path]:
+        return [
             Path.cwd() / "info.json",
             Path(__file__).resolve().parent.parent / "info.json",
         ]
-        for path in candidates:
+
+    def _load_info_data(self) -> dict:
+        for path in self._info_json_candidates():
             if not path.exists():
                 continue
             for enc in ("utf-8-sig", "utf-8", "gb18030"):
@@ -73,6 +77,8 @@ class App(tk.Tk):
                         data = json.load(f)
                 except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                     continue
+                self._info_json_path = path
+                self._info_json_encoding = enc
                 return data if isinstance(data, dict) else {}
         return {}
 
@@ -360,6 +366,7 @@ class App(tk.Tk):
 
         self._party_widgets[key] = {
             "selector_var": selector_var,
+            "selector": selector,
             "name_entry": name_entry,
             "name_var": name_var,
             "tax_entry": tax_entry,
@@ -546,6 +553,119 @@ class App(tk.Tk):
     def _on_table_type_change(self):
         self._build_cost_table()
 
+    def _collect_new_suppliers(self) -> list[dict]:
+        companies = self._info_data.get("companies")
+        existing: set[tuple[str, str]] = set()
+        if isinstance(companies, list):
+            for item in companies:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("company_name") or "").strip()
+                tax = str(item.get("tax_id") or "").strip()
+                if name and tax:
+                    existing.add((name, tax))
+
+        new_suppliers: list[dict] = []
+        pending_keys: set[tuple[str, str]] = set()
+        for party in self._party_widgets.values():
+            if party["selector_var"].get().strip() != "其他":
+                continue
+            company_name = party["name_var"].get().strip()
+            tax_id = party["tax_entry"].get().strip()
+            if not company_name or not tax_id:
+                continue
+            key = (company_name, tax_id)
+            if key in existing or key in pending_keys:
+                continue
+            pending_keys.add(key)
+            new_suppliers.append(
+                {
+                    "provider": "",
+                    "company_name": company_name,
+                    "tax_id": tax_id,
+                }
+            )
+        return new_suppliers
+
+    def _save_new_suppliers(self, suppliers: list[dict]) -> bool:
+        if not suppliers:
+            return True
+        companies = self._info_data.get("companies")
+        if not isinstance(companies, list):
+            companies = []
+            self._info_data["companies"] = companies
+
+        existing: set[tuple[str, str]] = set()
+        for item in companies:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("company_name") or "").strip()
+            tax = str(item.get("tax_id") or "").strip()
+            if name and tax:
+                existing.add((name, tax))
+
+        append_count = 0
+        for item in suppliers:
+            company_name = str(item.get("company_name") or "").strip()
+            tax_id = str(item.get("tax_id") or "").strip()
+            if not company_name or not tax_id:
+                continue
+            key = (company_name, tax_id)
+            if key in existing:
+                continue
+            companies.append(
+                {
+                    "provider": str(item.get("provider") or "").strip(),
+                    "company_name": company_name,
+                    "tax_id": tax_id,
+                }
+            )
+            existing.add(key)
+            append_count += 1
+
+        if append_count == 0:
+            return True
+
+        try:
+            self._info_json_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._info_json_path.open("w", encoding=self._info_json_encoding) as f:
+                json.dump(self._info_data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+        except (OSError, UnicodeEncodeError) as exc:
+            messagebox.showerror("保存失败", f"写入 info.json 失败：\n{exc}")
+            return False
+
+        self._supplier_options_map = self._build_supplier_options(self._info_data.get("companies"))
+        supplier_values = list(self._supplier_options_map.keys()) + ["其他"]
+        for party in self._party_widgets.values():
+            selector = party.get("selector")
+            if selector is not None:
+                selector.configure(values=supplier_values)
+        return True
+
+    def _confirm_save_new_suppliers(self) -> bool:
+        suppliers = self._collect_new_suppliers()
+        if not suppliers:
+            return True
+
+        lines = [
+            f"{idx}. {item['company_name']}（{item['tax_id']}）"
+            for idx, item in enumerate(suppliers, start=1)
+        ]
+        prompt = (
+            "检测到以下新供应商（下拉框当前为“其他”）：\n"
+            + "\n".join(lines)
+            + "\n\n是否记录？"
+        )
+        if not messagebox.askyesno("记录新供应商", prompt):
+            return True
+
+        if not self._save_new_suppliers(suppliers):
+            return False
+
+        messagebox.showinfo("已记录", f"已记录{len(suppliers)} 个新供应商")
+        return True
+
     def _on_supplier_selected(self, key: str):
         party = self._party_widgets.get(key)
         if not party:
@@ -630,6 +750,9 @@ class App(tk.Tk):
         business_desc = self._business_desc.get("1.0", tk.END).strip()
         if not business_desc:
             messagebox.showwarning("提示", "请填写业务描述")
+            return
+
+        if not self._confirm_save_new_suppliers():
             return
 
         self._recalc_total()
